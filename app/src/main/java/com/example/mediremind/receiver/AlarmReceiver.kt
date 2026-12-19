@@ -15,8 +15,10 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.mediremind.R
-import com.example.mediremind.alarm.AlarmSoundController
 import com.example.mediremind.alarm.AndroidAlarmScheduler
+import com.example.mediremind.alarm.MedicineReminderService
+import com.example.mediremind.alarm.PendingDoseReminders
+import com.example.mediremind.alarm.PreReminderLedger
 import com.example.mediremind.data.local.AppDatabase
 import com.example.mediremind.ui.screens.AlarmAlertActivity
 import kotlinx.coroutines.CoroutineScope
@@ -26,47 +28,64 @@ import java.time.LocalDate
 
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val payload = AlarmPayload.from(intent)
+        if (!payload.isTest && (intent.action == ACTION_MARK_TAKEN || intent.action == ACTION_SNOOZE)) {
+            // Older notification actions can only open the app for a real dose.
+            context.startActivity(Intent(context, com.example.mediremind.MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
+            return
+        }
         when (intent.action) {
-            ACTION_ALARM_TRIGGER -> handleAlarmTrigger(context, intent)
-            ACTION_MARK_TAKEN -> handleMarkTaken(context, intent)
-            ACTION_SNOOZE -> handleSnooze(context, intent)
+            ACTION_PRE_REMINDER, ACTION_ALARM_TRIGGER -> playReminder(context, payload, intent.action == ACTION_ALARM_TRIGGER)
+            ACTION_MARK_TAKEN -> handleMarkTaken(context, payload)
+            ACTION_SNOOZE -> handleSnooze(context, payload)
         }
     }
 
-    private fun handleAlarmTrigger(context: Context, intent: Intent) {
-        val payload = AlarmPayload.from(intent)
-        AlarmSoundController.start(context)
-        createNotificationChannel(context)
-        showAlarmNotification(context, payload)
+    private fun playReminder(context: Context, payload: AlarmPayload, atDoseTime: Boolean) {
+        // Start while the exact alarm grants the foreground-service launch exemption.
+        MedicineReminderService.start(context, payload, atDoseTime)
+        if (payload.isTest) {
+            if (atDoseTime) {
+                createNotificationChannel(context)
+                showAlarmNotification(context, payload)
+            }
+            return
+        }
 
-        if (!payload.isTest && payload.reminderTime != null) {
-            val pending = goAsync()
-            CoroutineScope(Dispatchers.IO).launch {
-                try { AndroidAlarmScheduler(context).rescheduleAll() }
-                finally { pending.finish() }
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                if (atDoseTime) AndroidAlarmScheduler(context).rescheduleAfterAlarm(payload.scheduleId)
+                else PendingDoseReminders.refresh(context)
+            } catch (_: Exception) {
+                PreReminderLedger(context).status("Chưa cập nhật được lịch nhắc. Mở ứng dụng để kiểm tra.")
+            } finally {
+                pending.finish()
             }
         }
     }
 
-    private fun handleMarkTaken(context: Context, intent: Intent) {
-        val pendingResult = goAsync()
-        val payload = AlarmPayload.from(intent)
-        AlarmSoundController.stop()
+    private fun handleMarkTaken(context: Context, payload: AlarmPayload) {
+        MedicineReminderService.silenceDueAlarms(context)
         NotificationManagerCompat.from(context).cancel(payload.scheduleId.toInt())
+        if (payload.scheduleId <= 0 || payload.medicineId <= 0) return
 
+        val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
-            AppDatabase.getInstance(context).doseLogDao().markDoseTaken(
-                medicineId = payload.medicineId,
-                scheduleId = payload.scheduleId,
-                dateEpochDay = LocalDate.now().toEpochDay()
-            )
-            pendingResult.finish()
+            try {
+                AppDatabase.getInstance(context).doseLogDao().markDoseTaken(
+                    medicineId = payload.medicineId,
+                    scheduleId = payload.scheduleId,
+                    dateEpochDay = LocalDate.now().toEpochDay()
+                )
+                AndroidAlarmScheduler(context).rescheduleAll()
+            } finally { pendingResult.finish() }
         }
     }
 
-    private fun handleSnooze(context: Context, intent: Intent) {
-        val payload = AlarmPayload.from(intent)
-        AlarmSoundController.stop()
+    private fun handleSnooze(context: Context, payload: AlarmPayload) {
+        MedicineReminderService.silenceDueAlarms(context)
         NotificationManagerCompat.from(context).cancel(payload.scheduleId.toInt())
         AndroidAlarmScheduler(context).scheduleAfterDelay(
             scheduleId = payload.scheduleId,
@@ -159,6 +178,7 @@ class AlarmReceiver : BroadcastReceiver() {
 
     companion object {
         const val ACTION_ALARM_TRIGGER = "com.example.mediremind.action.ALARM_TRIGGER"
+        const val ACTION_PRE_REMINDER = "com.example.mediremind.action.PRE_REMINDER"
         const val ACTION_MARK_TAKEN = "com.example.mediremind.action.MARK_TAKEN"
         const val ACTION_SNOOZE = "com.example.mediremind.action.SNOOZE"
 
@@ -169,6 +189,7 @@ class AlarmReceiver : BroadcastReceiver() {
         const val EXTRA_INSTRUCTION = "extra_instruction"
         const val EXTRA_REMINDER_TIME = "extra_reminder_time"
         const val EXTRA_IS_TEST = "extra_is_test"
+        const val EXTRA_DUE_AT_MILLIS = "extra_due_at_millis"
 
         const val CHANNEL_ID = "medicine_alarm_channel"
         private const val TAKEN_REQUEST_OFFSET = 10_000
@@ -184,7 +205,8 @@ data class AlarmPayload(
     val dosage: String,
     val instruction: String,
     val reminderTime: String?,
-    val isTest: Boolean
+    val isTest: Boolean,
+    val dueAtMillis: Long = 0L
 ) {
     fun toReceiverIntent(context: Context, actionName: String): Intent {
         return Intent(context, AlarmReceiver::class.java).apply {
@@ -196,6 +218,7 @@ data class AlarmPayload(
             putExtra(AlarmReceiver.EXTRA_INSTRUCTION, instruction)
             putExtra(AlarmReceiver.EXTRA_REMINDER_TIME, reminderTime)
             putExtra(AlarmReceiver.EXTRA_IS_TEST, isTest)
+            putExtra(AlarmReceiver.EXTRA_DUE_AT_MILLIS, dueAtMillis)
         }
     }
 
@@ -209,7 +232,8 @@ data class AlarmPayload(
                 dosage = intent.getStringExtra(AlarmReceiver.EXTRA_DOSAGE) ?: "",
                 instruction = intent.getStringExtra(AlarmReceiver.EXTRA_INSTRUCTION) ?: "",
                 reminderTime = intent.getStringExtra(AlarmReceiver.EXTRA_REMINDER_TIME),
-                isTest = intent.getBooleanExtra(AlarmReceiver.EXTRA_IS_TEST, false)
+                isTest = intent.getBooleanExtra(AlarmReceiver.EXTRA_IS_TEST, false),
+                dueAtMillis = intent.getLongExtra(AlarmReceiver.EXTRA_DUE_AT_MILLIS, 0L)
             )
         }
     }

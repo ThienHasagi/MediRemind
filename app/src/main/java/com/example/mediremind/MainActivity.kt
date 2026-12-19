@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -16,6 +17,7 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -45,6 +47,7 @@ import androidx.activity.compose.BackHandler
 class MainActivity : ComponentActivity() {
     private var pendingEmergencyPhone: String? = null
     private var permissionMessage by mutableStateOf<String?>(null)
+    private var notificationOpenCount by mutableStateOf(0)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -85,7 +88,7 @@ class MainActivity : ComponentActivity() {
 
     private val caregiverDashboardViewModel: CaregiverDashboardViewModel by viewModels {
         val app = application as MediRemindApp
-        CaregiverDashboardViewModel.factory(app.firestoreRepository)
+        CaregiverDashboardViewModel.factory(app.firestoreRepository, app.drugSafetyService)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -97,27 +100,31 @@ class MainActivity : ComponentActivity() {
         val app = application as MediRemindApp
         setContent {
             MediRemindTheme {
-                permissionMessage?.let { message ->
-                    androidx.compose.material3.AlertDialog(
-                        onDismissRequest = { permissionMessage = null },
-                        title = { androidx.compose.material3.Text("Cần kiểm tra quyền") },
-                        text = { androidx.compose.material3.Text(message) },
-                        confirmButton = { androidx.compose.material3.TextButton(onClick = {
-                            permissionMessage = null
-                            runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
-                        }) { androidx.compose.material3.Text("Mở cài đặt") } },
-                        dismissButton = { androidx.compose.material3.TextButton(onClick = { permissionMessage = null }) { androidx.compose.material3.Text("Đóng") } }
+                val role by app.userPreferences.userRoleFlow.collectAsStateWithLifecycle(initialValue = UserRole.NONE)
+                com.example.mediremind.ui.screens.ParentTheme(enabled = role == UserRole.ELDERLY) {
+                    permissionMessage?.let { message ->
+                        androidx.compose.material3.AlertDialog(
+                            onDismissRequest = { permissionMessage = null },
+                            title = { androidx.compose.material3.Text("Cần kiểm tra quyền") },
+                            text = { androidx.compose.material3.Text(message) },
+                            confirmButton = { androidx.compose.material3.TextButton(onClick = {
+                                permissionMessage = null
+                                runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
+                            }) { androidx.compose.material3.Text("Mở cài đặt") } },
+                            dismissButton = { androidx.compose.material3.TextButton(onClick = { permissionMessage = null }) { androidx.compose.material3.Text("Đóng") } }
+                        )
+                    }
+                    androidx.compose.foundation.layout.Column {
+                    com.example.mediremind.ui.screens.ConnectionStatus()
+                    MediRemindRoleRouter(
+                        app = app,
+                        homeViewModel = homeViewModel,
+                        roleSelectionViewModel = roleSelectionViewModel,
+                        caregiverDashboardViewModel = caregiverDashboardViewModel,
+                        notificationOpenCount = notificationOpenCount,
+                        onCallPhoneClick = ::requestCallPermissionAndCall
                     )
-                }
-                androidx.compose.foundation.layout.Column {
-                com.example.mediremind.ui.screens.ConnectionStatus()
-                MediRemindRoleRouter(
-                    app = app,
-                    homeViewModel = homeViewModel,
-                    roleSelectionViewModel = roleSelectionViewModel,
-                    caregiverDashboardViewModel = caregiverDashboardViewModel,
-                    onCallPhoneClick = ::requestCallPermissionAndCall
-                )
+                    }
                 }
             }
         }
@@ -125,6 +132,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        rescheduleAlarmsFromDatabase()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        notificationOpenCount++
         rescheduleAlarmsFromDatabase()
     }
 
@@ -202,6 +216,7 @@ private fun MediRemindRoleRouter(
     homeViewModel: HomeViewModel,
     roleSelectionViewModel: RoleSelectionViewModel,
     caregiverDashboardViewModel: CaregiverDashboardViewModel,
+    notificationOpenCount: Int,
     onCallPhoneClick: (String) -> Unit
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -218,8 +233,29 @@ private fun MediRemindRoleRouter(
         initialValue = ""
     )
     var caregiverScreen by remember { mutableStateOf(CaregiverScreen.Dashboard) }
+    var showCabinet by remember(userRole, pairCode) { mutableStateOf(false) }
     var parsedMedicine by remember { mutableStateOf<ParsedMedicineUiModel?>(null) }
+    var remainingScannedMedicines by remember { mutableStateOf<List<ParsedMedicineUiModel>>(emptyList()) }
     val caregiverState by caregiverDashboardViewModel.uiState.collectAsStateWithLifecycle()
+    val safetyState by caregiverDashboardViewModel.safetyState.collectAsStateWithLifecycle()
+    if (userRole == UserRole.ELDERLY) {
+        key(notificationOpenCount) { com.example.mediremind.ui.screens.MissedDoseOverlay(app) }
+    }
+    if (userRole == UserRole.CAREGIVER && caregiverScreen == CaregiverScreen.AddEdit &&
+        (safetyState.review != null || safetyState.progress != null || safetyState.error != null)) {
+        // The review opens in a fresh window so it cannot inherit the checking dialog's content.
+        key(safetyState.review?.report != null) {
+            com.example.mediremind.ui.screens.MedicineSafetyDialog(
+                state = safetyState,
+                onDismiss = caregiverDashboardViewModel::dismissSafety,
+                onRetry = caregiverDashboardViewModel::prepareSafety,
+                onIngredientChange = caregiverDashboardViewModel::updateSafetyIngredient,
+                onSuggest = caregiverDashboardViewModel::suggestSafetyIngredients,
+                onCheck = caregiverDashboardViewModel::checkSafety,
+                onEdit = caregiverDashboardViewModel::editSafetyIngredients,
+                onSave = caregiverDashboardViewModel::saveReviewedMedicine)
+        }
+    }
     var profileRetry by remember { mutableStateOf(0) }
     var profileError by remember { mutableStateOf<String?>(null) }
     BackHandler(userRole == UserRole.CAREGIVER && caregiverScreen != CaregiverScreen.Dashboard) {
@@ -261,6 +297,8 @@ private fun MediRemindRoleRouter(
             CaregiverScreen.Dashboard -> CaregiverDashboardScreen(
                 viewModel = caregiverDashboardViewModel,
                 pairCode = pairCode,
+                showCabinet = showCabinet,
+                onTabChange = { showCabinet = it },
                 onQuickCallClick = {
                     if (parentPhone.isNotBlank()) {
                         onCallPhoneClick(parentPhone)
@@ -277,6 +315,7 @@ private fun MediRemindRoleRouter(
                 onManualMedicineClick = {
                     caregiverDashboardViewModel.newDraft()
                     parsedMedicine = null
+                    remainingScannedMedicines = emptyList()
                     caregiverScreen = CaregiverScreen.AddEdit
                 }
             )
@@ -313,32 +352,44 @@ private fun MediRemindRoleRouter(
                 onParsedMedicines = { medicines ->
                     caregiverDashboardViewModel.newDraft()
                     parsedMedicine = medicines.firstOrNull()
+                    remainingScannedMedicines = medicines.drop(1)
                     caregiverScreen = CaregiverScreen.AddEdit
                 }
             )
 
-            CaregiverScreen.AddEdit -> AddEditMedicineScreen(
-                initialMedicine = parsedMedicine,
-                isSaving = caregiverState.isSaving,
-                errorMessage = caregiverState.errorMessage,
-                onBackClick = {
-                    caregiverScreen = CaregiverScreen.Dashboard
-                },
-                onSaveClick = { name, dosage, instruction, scheduleTimes, repeatType, startDate ->
-                    caregiverDashboardViewModel.addMedicine(
-                        name = name,
-                        dosage = dosage,
-                        instruction = instruction,
-                        scheduleTimes = scheduleTimes,
-                        repeatType = repeatType,
-                        startDateEpochDay = startDate,
-                        onSaved = {
-                            parsedMedicine = null
-                            caregiverScreen = CaregiverScreen.Dashboard
-                        }
-                    )
-                }
-            )
+            CaregiverScreen.AddEdit -> key(remainingScannedMedicines.size) {
+                AddEditMedicineScreen(
+                    initialMedicine = parsedMedicine,
+                    isSaving = caregiverState.isSaving,
+                    errorMessage = caregiverState.errorMessage,
+                    remainingScannedCount = remainingScannedMedicines.size,
+                    defaultStartDateEpochDay = maxOf(caregiverState.selectedDateEpochDay, java.time.LocalDate.now().toEpochDay()),
+                    onBackClick = {
+                        caregiverScreen = CaregiverScreen.Dashboard
+                    },
+                    onSaveClick = { name, dosage, instruction, scheduleTimes, repeatType, startDate ->
+                        caregiverDashboardViewModel.addMedicine(
+                            name = name,
+                            dosage = dosage,
+                            instruction = instruction,
+                            scheduleTimes = scheduleTimes,
+                            repeatType = repeatType,
+                            startDateEpochDay = startDate,
+                            onSaved = {
+                                Toast.makeText(app, "Đã lưu thuốc vào tủ thuốc.", Toast.LENGTH_SHORT).show()
+                                showCabinet = true
+                                parsedMedicine = remainingScannedMedicines.firstOrNull()
+                                remainingScannedMedicines = remainingScannedMedicines.drop(1)
+                                if (parsedMedicine == null) {
+                                    caregiverScreen = CaregiverScreen.Dashboard
+                                } else {
+                                    caregiverDashboardViewModel.newDraft()
+                                }
+                            }
+                        )
+                    }
+                )
+            }
         }
     }
 }

@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,6 +16,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -34,10 +35,11 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.toMutableStateList
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -45,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mediremind.data.ai.ParsedMedicineUiModel
+import com.example.mediremind.data.ai.MedicineFormPrefill
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -61,23 +64,30 @@ fun AddEditMedicineScreen(
     ) -> Unit,
     modifier: Modifier = Modifier,
     isSaving: Boolean = false,
-    errorMessage: String? = null
+    errorMessage: String? = null,
+    remainingScannedCount: Int = 0,
+    defaultStartDateEpochDay: Long = java.time.LocalDate.now().toEpochDay()
 ) {
+    val context = LocalContext.current
+    val prefill = remember(initialMedicine, defaultStartDateEpochDay) {
+        MedicineFormPrefill.from(initialMedicine, java.time.LocalDate.ofEpochDay(defaultStartDateEpochDay))
+    }
     var name by rememberSaveable(initialMedicine) {
-        mutableStateOf(initialMedicine?.medicineName.orEmpty())
+        mutableStateOf(prefill.name)
     }
     var dosage by rememberSaveable(initialMedicine) {
-        mutableStateOf(initialMedicine?.dosage.orEmpty())
+        mutableStateOf(prefill.dosage)
     }
     var instruction by rememberSaveable(initialMedicine) {
-        mutableStateOf(initialMedicine?.instruction.orEmpty())
+        mutableStateOf(prefill.instruction)
     }
-    var selectedRepeatType by rememberSaveable { mutableStateOf("DAILY") }
-    var startDate by rememberSaveable { mutableStateOf(java.time.LocalDate.now().toString()) }
-    val scheduleTimes = remember(initialMedicine) {
-        mutableStateListOf<String>().apply {
-            addAll(initialMedicine?.scheduleTimes?.ifEmpty { listOf("08:00") } ?: listOf("08:00"))
-        }
+    var selectedRepeatType by rememberSaveable(initialMedicine) { mutableStateOf(prefill.repeatType) }
+    var startDate by rememberSaveable(initialMedicine) { mutableStateOf(prefill.startDate) }
+    val scheduleTimes = rememberSaveable(initialMedicine, saver = listSaver(
+        save = { times: androidx.compose.runtime.snapshots.SnapshotStateList<String> -> times.toList() },
+        restore = { it.toMutableStateList() }
+    )) {
+        prefill.scheduleTimes.toMutableStateList()
     }
     var showTimePicker by rememberSaveable { mutableStateOf(false) }
     var validationError by rememberSaveable { mutableStateOf<String?>(null) }
@@ -111,11 +121,22 @@ fun AddEditMedicineScreen(
             contentPadding = PaddingValues(18.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            if (initialMedicine != null) {
+                item {
+                    Text("Kết quả đọc từ đơn thuốc bằng AI. Kiểm tra tên thuốc, liều và giờ uống trước khi lưu. Bổ sung các mục còn trống theo đơn gốc.",
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.primary)
+                    if (remainingScannedCount > 0) {
+                        Text("Còn $remainingScannedCount thuốc tiếp theo. Lưu thuốc này để tiếp tục.")
+                    }
+                }
+            }
             item {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text("Tên thuốc") },
+                    enabled = !isSaving,
+                    supportingText = if (initialMedicine != null && name.isBlank()) ({ Text("Chưa đọc rõ tên thuốc. Bạn bổ sung theo đơn gốc.") }) else null,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -125,6 +146,7 @@ fun AddEditMedicineScreen(
                     value = dosage,
                     onValueChange = { dosage = it },
                     label = { Text("Liều lượng, ví dụ: 1 viên") },
+                    supportingText = if (initialMedicine != null && dosage.isBlank()) ({ Text("Chưa có liều lượng rõ ràng. Bạn bổ sung theo đơn gốc.") }) else null,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -134,6 +156,7 @@ fun AddEditMedicineScreen(
                     value = instruction,
                     onValueChange = { instruction = it },
                     label = { Text("Hướng dẫn, ví dụ: Uống sau ăn no, hoặc khi sốt > 38.5°C") },
+                    supportingText = if (initialMedicine != null && instruction.isBlank()) ({ Text("Chưa đọc rõ hướng dẫn. Bạn bổ sung theo đơn gốc.") }) else null,
                     minLines = 2,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -146,6 +169,10 @@ fun AddEditMedicineScreen(
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold
                     )
+                    if (initialMedicine != null && selectedRepeatType.isBlank()) {
+                        Text("Chưa xác định được loại lịch từ đơn. Bạn chọn loại phù hợp bên dưới.",
+                            color = androidx.compose.material3.MaterialTheme.colorScheme.error)
+                    }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -167,13 +194,23 @@ fun AddEditMedicineScreen(
                 }
             }
 
-            if (selectedRepeatType != "AS_NEEDED") {
                 item {
                     OutlinedTextField(value = startDate, onValueChange = { startDate = it },
                         label = { Text("Ngày bắt đầu (yyyy-MM-dd)") }, singleLine = true,
-                        supportingText = { Text("Tháng thiếu ngày sẽ nhắc vào ngày cuối tháng; 29/2 chuyển thành 28/2 khi cần.") },
+                        trailingIcon = {
+                            IconButton(onClick = {
+                                val date = runCatching { java.time.LocalDate.parse(startDate) }.getOrDefault(java.time.LocalDate.now())
+                                android.app.DatePickerDialog(context, { _, year, month, day ->
+                                    startDate = java.time.LocalDate.of(year, month + 1, day).toString()
+                                }, date.year, date.monthValue - 1, date.dayOfMonth).show()
+                            }) { Icon(Icons.Default.CalendarMonth, contentDescription = "Chọn ngày bắt đầu") }
+                        },
+                        supportingText = { Text(if (initialMedicine != null && startDate.isBlank())
+                            "Đơn chưa ghi rõ ngày bắt đầu. Bạn bổ sung ngày bắt đầu uống thuốc."
+                            else "Tháng thiếu ngày sẽ nhắc vào ngày cuối tháng; 29/2 chuyển thành 28/2 khi cần.") },
                         modifier = Modifier.fillMaxWidth())
                 }
+            if (selectedRepeatType != "AS_NEEDED") {
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
@@ -181,6 +218,16 @@ fun AddEditMedicineScreen(
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold
                         )
+                        if (prefill.prescribedTimesPerDay > 0) {
+                            Text("Đơn ghi ${prefill.prescribedTimesPerDay} lần/ngày; đã chọn ${scheduleTimes.size} mốc giờ.",
+                                color = if (scheduleTimes.size != prefill.prescribedTimesPerDay)
+                                    androidx.compose.material3.MaterialTheme.colorScheme.error
+                                else androidx.compose.material3.MaterialTheme.colorScheme.primary)
+                        }
+                        if (initialMedicine != null && scheduleTimes.isEmpty()) {
+                            Text("Chưa có giờ cụ thể trong đơn. Bạn chọn giờ nhắc; thông tin sáng/trưa/tối được giữ trong Hướng dẫn.",
+                                color = androidx.compose.material3.MaterialTheme.colorScheme.error)
+                        }
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -261,7 +308,7 @@ fun AddEditMedicineScreen(
                             selectedRepeatType
                         )
                         val parsedDate = runCatching { java.time.LocalDate.parse(startDate) }.getOrNull()
-                        if (selectedRepeatType != "AS_NEEDED" && parsedDate == null) {
+                        if (validationError == null && (selectedRepeatType != "AS_NEEDED" || startDate.isNotBlank()) && parsedDate == null) {
                             validationError = "Ngày không hợp lệ. Nhập theo yyyy-MM-dd."
                         }
                         if (validationError == null) {
@@ -271,7 +318,7 @@ fun AddEditMedicineScreen(
                                 instruction.trim(),
                                 if (selectedRepeatType == "AS_NEEDED") listOf("Khi cần") else scheduleTimes.sorted(),
                                 selectedRepeatType,
-                                (if (selectedRepeatType == "AS_NEEDED") java.time.LocalDate.now() else parsedDate!!).toEpochDay()
+                                parsedDate?.toEpochDay() ?: 0L
                             )
                         }
                     },
@@ -285,7 +332,7 @@ fun AddEditMedicineScreen(
                     )
                 ) {
                     Text(
-                        text = if (isSaving) "ĐANG LƯU…" else "LƯU LỊCH UỐNG CHO BỐ/MẸ",
+                        text = if (isSaving) "ĐANG XỬ LÝ…" else "KIỂM TRA & LƯU THUỐC",
                         fontSize = 18.sp,
                         fontWeight = FontWeight.ExtraBold
                     )
@@ -338,6 +385,7 @@ private fun validateMedicineInput(
         name.isBlank() -> "Vui lòng nhập tên thuốc."
         dosage.isBlank() -> "Vui lòng nhập liều lượng."
         instruction.isBlank() -> "Vui lòng nhập hướng dẫn uống thuốc."
+        repeatType !in ParsedMedicineUiModel.REPEAT_TYPES -> "Vui lòng chọn tần suất / loại thuốc."
         repeatType != "AS_NEEDED" && scheduleTimes.isEmpty() -> "Vui lòng chọn ít nhất một giờ uống."
         else -> null
     }

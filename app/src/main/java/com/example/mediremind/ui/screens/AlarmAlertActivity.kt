@@ -17,6 +17,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,8 +42,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.mediremind.alarm.AlarmSoundController
 import com.example.mediremind.alarm.AndroidAlarmScheduler
+import com.example.mediremind.alarm.MedicineReminderService
 import com.example.mediremind.data.local.AppDatabase
 import com.example.mediremind.receiver.AlarmPayload
 import com.example.mediremind.receiver.AlarmReceiver
@@ -58,6 +61,12 @@ class AlarmAlertActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!AlarmPayload.from(intent).isTest) {
+            startActivity(Intent(this, com.example.mediremind.MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            finish()
+            return
+        }
         configureLockScreenBehavior()
         payload = AlarmPayload.from(intent)
 
@@ -103,7 +112,7 @@ class AlarmAlertActivity : ComponentActivity() {
 
     private fun markTakenAndClose() {
         val currentPayload = payload ?: return
-        AlarmSoundController.stop()
+        MedicineReminderService.silenceDueAlarms(this)
         cancelNotification(currentPayload.scheduleId)
 
         if (currentPayload.medicineId <= 0L || currentPayload.scheduleId <= 0L) {
@@ -117,13 +126,14 @@ class AlarmAlertActivity : ComponentActivity() {
                 scheduleId = currentPayload.scheduleId,
                 dateEpochDay = LocalDate.now().toEpochDay()
             )
+            AndroidAlarmScheduler(this@AlarmAlertActivity).rescheduleAll()
             finish()
         }
     }
 
     private fun snoozeAndClose() {
         val currentPayload = payload ?: return
-        AlarmSoundController.stop()
+        MedicineReminderService.silenceDueAlarms(this)
         cancelNotification(currentPayload.scheduleId)
 
         AndroidAlarmScheduler(this).scheduleAfterDelay(
@@ -155,6 +165,7 @@ class AlarmAlertActivity : ComponentActivity() {
                 putExtra(AlarmReceiver.EXTRA_INSTRUCTION, payload.instruction)
                 putExtra(AlarmReceiver.EXTRA_REMINDER_TIME, payload.reminderTime)
                 putExtra(AlarmReceiver.EXTRA_IS_TEST, payload.isTest)
+                putExtra(AlarmReceiver.EXTRA_DUE_AT_MILLIS, payload.dueAtMillis)
             }
         }
     }
@@ -170,6 +181,7 @@ private fun AlarmAlertScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFFB71C1C))
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp, vertical = 36.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -184,7 +196,7 @@ private fun AlarmAlertScreen(
         Spacer(modifier = Modifier.height(22.dp))
 
         Text(
-            text = "ĐẾN GIỜ UỐNG THUỐC",
+            text = "Đến giờ uống thuốc",
             color = Color.White,
             fontSize = 32.sp,
             lineHeight = 38.sp,
@@ -231,7 +243,7 @@ private fun AlarmAlertScreen(
             onClick = onTakenClick,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(72.dp),
+                .heightIn(min = 72.dp),
             shape = RoundedCornerShape(18.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = Color(0xFF2E7D32),
@@ -257,7 +269,7 @@ private fun AlarmAlertScreen(
             onClick = onSnoozeClick,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(72.dp),
+                .heightIn(min = 72.dp),
             shape = RoundedCornerShape(18.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = Color(0xFFFFA000),

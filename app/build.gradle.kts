@@ -28,6 +28,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
+        testInstrumentationRunner = "com.example.mediremind.PrescriptionScanInstrumentation"
 
         val geminiApiKey = localProperties.getProperty("GEMINI_API_KEY", "")
             .replace("\\", "\\\\")
@@ -41,6 +42,24 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    // Separate app IDs keep both demo roles installed with independent local data.
+    buildTypes {
+        create("demoParent") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".demo.parent"
+            versionNameSuffix = "-demo-parent"
+            resValue("string", "app_name", "Nhắc thuốc - Bố mẹ")
+            matchingFallbacks += listOf("debug")
+        }
+        create("demoChild") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".demo.child"
+            versionNameSuffix = "-demo-child"
+            resValue("string", "app_name", "Nhắc thuốc - Con cái")
+            matchingFallbacks += listOf("debug")
+        }
     }
 
     compileOptions {

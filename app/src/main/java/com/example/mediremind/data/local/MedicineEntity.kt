@@ -14,5 +14,9 @@ data class MedicineEntity(
     val repeatType: String = "DAILY",
     val startDateEpochDay: Long = 0L,
     val notes: String = "",
+    @androidx.room.ColumnInfo(defaultValue = "'[]'")
+    val activeIngredientsJson: String = "[]",
+    @androidx.room.ColumnInfo(defaultValue = "'UNRESOLVED'")
+    val ingredientStatus: String = "UNRESOLVED",
     val createdAt: Long = System.currentTimeMillis()
 )

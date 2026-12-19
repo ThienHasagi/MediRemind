@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.filled.Brightness5
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -32,12 +34,16 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
@@ -51,7 +57,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.mediremind.ui.viewmodel.DoseUiItem
 import com.example.mediremind.ui.viewmodel.HomeViewModel
 import java.time.Instant
-import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -67,6 +72,23 @@ private val TakenBackground = Color(0xFFE8F5E9)
 private val TakenBorder = Color(0xFF2E7D32)
 private val PrimaryGreen = Color(0xFF2E7D32)
 
+@Composable
+internal fun ParentTheme(enabled: Boolean, content: @Composable () -> Unit) {
+    if (!enabled) {
+        content()
+        return
+    }
+    val type = androidx.compose.material3.MaterialTheme.typography
+    val body = type.bodyLarge.copy(fontSize = 22.sp, lineHeight = 30.sp)
+    val label = body.copy(fontWeight = FontWeight.SemiBold)
+    androidx.compose.material3.MaterialTheme(
+        typography = type.copy(bodyLarge = body, bodyMedium = body, bodySmall = body,
+            labelLarge = label, labelMedium = label, labelSmall = label,
+            titleMedium = label, titleLarge = type.titleLarge.copy(fontSize = 28.sp, lineHeight = 36.sp)),
+        content = content
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ElderlyHomeScreen(
@@ -77,26 +99,25 @@ fun ElderlyHomeScreen(
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val allDoses = uiState.morningDoses + uiState.afternoonDoses + uiState.eveningDoses
-    val morningDoses = allDoses.filter { isMorning(it.reminderTime) }
-    val nightDoses = allDoses.filterNot { isMorning(it.reminderTime) }
-
-    LaunchedEffect(pairCode, allDoses, uiState.asNeededDoses) {
-        viewModel.syncVisibleDosesToFirestore(pairCode)
-    }
+    val snackbar = remember { SnackbarHostState() }
+    val refreshDashboard = { viewModel.refreshFromServer(pairCode) }
 
     LaunchedEffect(pairCode) {
         viewModel.startRemoteMedicineSync(pairCode)
+    }
+    LaunchedEffect(uiState.successfulRefreshes) {
+        if (uiState.successfulRefreshes > 0) snackbar.showSnackbar("Đã làm mới lịch uống thuốc.")
     }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = ElderlyBackground,
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             CenterAlignedTopAppBar(
                 title = {
                     Text(
-                        text = "LỊCH UỐNG THUỐC",
+                        text = "Lịch uống thuốc",
                         color = Color(0xFF101010),
                         fontSize = 24.sp,
                         fontWeight = FontWeight.ExtraBold,
@@ -104,6 +125,9 @@ fun ElderlyHomeScreen(
                     )
                 },
                 actions = {
+                    IconButton(onClick = refreshDashboard, enabled = pairCode.isNotBlank() && !uiState.isRefreshing) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Làm mới lịch thuốc", tint = PrimaryGreen)
+                    }
                     EmergencyCallButton(
                         enabled = emergencyPhone.isNotBlank(),
                         onClick = { onCallChildClick(emergencyPhone) }
@@ -116,96 +140,67 @@ fun ElderlyHomeScreen(
             )
         }
     ) { padding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(
-                start = 18.dp,
-                top = 18.dp,
-                end = 18.dp,
-                bottom = 28.dp
-            ),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+        PullToRefreshBox(
+            isRefreshing = uiState.isRefreshing,
+            onRefresh = refreshDashboard,
+            modifier = Modifier.fillMaxSize().padding(padding)
         ) {
-            if (uiState.isLoading) {
-                item { androidx.compose.material3.CircularProgressIndicator() }
-            }
-            item { ReminderPermissionStatus() }
-            uiState.errorMessage?.let { message ->
-                item {
-                    Column {
-                        Text(message, color = Color(0xFFB71C1C), fontSize = 18.sp)
-                        Button(onClick = { viewModel.retry(pairCode) }) { Text("Thử lại") }
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 18.dp,
+                    top = 18.dp,
+                    end = 18.dp,
+                    bottom = 28.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
+                if (uiState.isLoading) {
+                    item { androidx.compose.material3.CircularProgressIndicator() }
+                }
+                item { ReminderPermissionStatus() }
+                uiState.errorMessage?.let { message ->
+                    item {
+                        Column {
+                            Text(message, color = Color(0xFFB71C1C), fontSize = 22.sp)
+                            Button(onClick = { viewModel.retry(pairCode) }) { Text("Thử lại") }
+                        }
                     }
                 }
-            }
-            if (pairCode.isNotBlank()) {
-                item {
-                    PairCodeCard(pairCode = pairCode)
+                if (uiState.waitingForDoseSync) {
+                    item {
+                        Text("Đã lưu trên máy. Đang chờ gửi xác nhận sang máy Con cái.", fontSize = 22.sp)
+                    }
                 }
-            }
-
-            if (!uiState.isLoading && !uiState.hasAnyDose) {
-                item {
-                    EmptyMedicineMessage(pairCode = pairCode)
+                if (!uiState.isLoading && !uiState.hasAnyDose) {
+                    item {
+                        EmptyMedicineMessage(pairCode = pairCode)
+                    }
                 }
-            }
 
-            if (uiState.asNeededDoses.isNotEmpty()) {
-                item { ElderlySectionHeader("THUỐC UỐNG KHI CẦN") }
-                items(
-                    items = uiState.asNeededDoses,
-                    key = { it.doseId }
-                ) { dose ->
-                    ElderlyMedicineCard(
-                        dose = dose,
-                        isMorningDose = true,
-                        onTakeMedicine = {
-                            viewModel.onTakeMedicine(dose.doseId, pairCode)
+                listOf(
+                    "Buổi sáng" to uiState.morningDoses,
+                    "Buổi chiều" to uiState.afternoonDoses,
+                    "Buổi tối và ban đêm" to uiState.eveningDoses,
+                    "Thuốc uống khi cần" to uiState.asNeededDoses
+                ).forEach { (title, doses) ->
+                    if (doses.isNotEmpty()) {
+                        item { ElderlySectionHeader(title) }
+                        items(items = doses, key = { it.doseId }) { dose ->
+                            ElderlyMedicineCard(dose, isMorningDose = dose !in uiState.eveningDoses) {
+                                viewModel.onTakeMedicine(dose.doseId, pairCode)
+                            }
                         }
-                    )
+                    }
                 }
-            }
-
-            if (morningDoses.isNotEmpty()) {
-                item { ElderlySectionHeader("CỮ SÁNG") }
-                items(
-                    items = morningDoses,
-                    key = { it.doseId }
-                ) { dose ->
-                    ElderlyMedicineCard(
-                        dose = dose,
-                        isMorningDose = true,
-                        onTakeMedicine = {
-                            viewModel.onTakeMedicine(dose.doseId, pairCode)
-                        }
-                    )
+                if (pairCode.isNotBlank() && uiState.hasAnyDose) {
+                    item { PairCodeCard(pairCode) }
                 }
-            }
-
-            if (nightDoses.isNotEmpty()) {
-                item { ElderlySectionHeader("CỮ TỐI") }
-                items(
-                    items = nightDoses,
-                    key = { it.doseId }
-                ) { dose ->
-                    ElderlyMedicineCard(
-                        dose = dose,
-                        isMorningDose = false,
-                        onTakeMedicine = {
-                            viewModel.onTakeMedicine(dose.doseId, pairCode)
-                        }
-                    )
-                }
+                item { VoiceReminderSettingsCard() }
             }
         }
     }
-}
-
-fun isMorning(timeStr: String): Boolean {
-    val time = runCatching { LocalTime.parse(timeStr) }.getOrNull() ?: return false
-    return !time.isBefore(LocalTime.of(5, 0)) && time.isBefore(LocalTime.of(15, 0))
 }
 
 @Composable
@@ -305,7 +300,7 @@ private fun ElderlyMedicineCard(
                     modifier = Modifier.size(38.dp)
                 )
                 Text(
-                    text = if (dose.isTaken) "✓ ĐÃ UỐNG" else dose.reminderTime,
+                    text = dose.reminderTime,
                     color = style.text,
                     fontSize = 28.sp,
                     lineHeight = 34.sp,
@@ -333,24 +328,26 @@ private fun ElderlyMedicineCard(
                 fontWeight = FontWeight.SemiBold
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            if (dose.instruction.isNotBlank()) {
+                Spacer(modifier = Modifier.height(12.dp))
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(
-                        color = if (isMorningDose || dose.isTaken) Color(0xFFFFECB3) else Color(0xFF31435F),
-                        shape = RoundedCornerShape(14.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            color = if (isMorningDose || dose.isTaken) Color(0xFFFFECB3) else Color(0xFF31435F),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Text(
+                        text = dose.instruction,
+                        color = if (isMorningDose || dose.isTaken) MorningText else Color.White,
+                        fontSize = 22.sp,
+                        lineHeight = 29.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
-                    .padding(horizontal = 14.dp, vertical = 12.dp)
-            ) {
-                Text(
-                    text = dose.instruction,
-                    color = if (isMorningDose || dose.isTaken) MorningText else Color.White,
-                    fontSize = 18.sp,
-                    lineHeight = 24.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
+                }
             }
 
             Spacer(modifier = Modifier.height(18.dp))
@@ -370,7 +367,7 @@ private fun ElderlyMedicineCard(
                     onClick = onTakeMedicine,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(64.dp),
+                        .heightIn(min = 64.dp),
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = PrimaryGreen,
@@ -378,9 +375,9 @@ private fun ElderlyMedicineCard(
                     )
                 ) {
                     Text(
-                        text = "TÔI ĐÃ UỐNG THUỐC NÀY",
-                        fontSize = 18.sp,
-                        lineHeight = 22.sp,
+                        text = "Tôi đã uống",
+                        fontSize = 22.sp,
+                        lineHeight = 29.sp,
                         fontWeight = FontWeight.ExtraBold,
                         textAlign = TextAlign.Center
                     )

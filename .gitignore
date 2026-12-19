@@ -27,3 +27,6 @@
 # Operating system files
 .DS_Store
 Thumbs.db
+# Local AI tooling (Graphify / Codex)
+graphify-out/
+.codex/

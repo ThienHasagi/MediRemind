@@ -4,10 +4,12 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import com.example.mediremind.R
 
 object AlarmSoundController {
     private var mediaPlayer: MediaPlayer? = null
@@ -22,12 +24,7 @@ object AlarmSoundController {
 
     @Synchronized
     fun stop() {
-        mediaPlayer?.run {
-            if (isPlaying) {
-                stop()
-            }
-            release()
-        }
+        mediaPlayer?.release()
         mediaPlayer = null
         vibrator?.cancel()
         vibrator = null
@@ -36,20 +33,32 @@ object AlarmSoundController {
     private fun startRingtone(context: Context) {
         mediaPlayer?.release()
 
-        val alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val alarmUri = RingtoneManager.getActualDefaultRingtoneUri(context, RingtoneManager.TYPE_ALARM)
+        mediaPlayer = alarmUri?.let { runCatching { playRingtone(context, it) }.getOrNull() }
+            ?: playRingtone(context, null)
+    }
 
-        mediaPlayer = MediaPlayer().apply {
-            setDataSource(context, alarmUri)
-            setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-            )
-            isLooping = true
-            prepare()
-            start()
+    private fun playRingtone(context: Context, uri: Uri?): MediaPlayer {
+        val player = MediaPlayer()
+        try {
+            player.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build())
+            if (uri != null) {
+                player.setDataSource(context, uri)
+            } else {
+                context.resources.openRawResourceFd(R.raw.reminder_ting).use {
+                    player.setDataSource(it.fileDescriptor, it.startOffset, it.length)
+                }
+            }
+            player.isLooping = true
+            player.prepare()
+            player.start()
+            return player
+        } catch (failure: Exception) {
+            player.release()
+            throw failure
         }
     }
 

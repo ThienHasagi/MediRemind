@@ -7,7 +7,10 @@ data class HomeUiState(
     val asNeededDoses: List<DoseUiItem> = emptyList(),
     val isLoading: Boolean = true,
     val errorMessage: String? = null,
-    val isOffline: Boolean = false
+    val isOffline: Boolean = false,
+    val isRefreshing: Boolean = false,
+    val successfulRefreshes: Int = 0,
+    val waitingForDoseSync: Boolean = false
 ) {
     val hasAnyDose: Boolean
         get() = morningDoses.isNotEmpty() ||

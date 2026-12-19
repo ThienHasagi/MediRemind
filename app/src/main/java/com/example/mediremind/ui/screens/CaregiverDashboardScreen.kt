@@ -30,6 +30,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -42,7 +44,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,10 +64,13 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CaregiverDashboardScreen(
     viewModel: CaregiverDashboardViewModel,
     pairCode: String,
+    showCabinet: Boolean,
+    onTabChange: (Boolean) -> Unit,
     onQuickCallClick: () -> Unit,
     onSettingsClick: () -> Unit,
     onAiPrescriptionClick: () -> Unit,
@@ -75,7 +79,7 @@ fun CaregiverDashboardScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
-    var selectedTabIndex by remember { mutableIntStateOf(0) }
+    val selectedTabIndex = if (showCabinet) 1 else 0
     var showAddChoiceDialog by remember { mutableStateOf(false) }
     var medicineToDelete by remember { mutableStateOf<FirestoreMedicineModel?>(null) }
 
@@ -99,89 +103,127 @@ fun CaregiverDashboardScreen(
             }
         }
     ) { padding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(18.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+        PullToRefreshBox(
+            isRefreshing = uiState.isRefreshing,
+            onRefresh = viewModel::refreshFromServer,
+            modifier = Modifier.fillMaxSize().padding(padding)
         ) {
-            if (uiState.isLoading || uiState.isSaving) {
-                item { androidx.compose.material3.LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
-            }
-            uiState.errorMessage?.let { message ->
-                item { Column { Text(message, color = Color(0xFFB71C1C))
-                    TextButton(onClick = viewModel::retry) { Text("Thử tải lại") }
-                } }
-            }
-            item {
-                DashboardHeader(
-                    pairCode = pairCode,
-                    onQuickCallClick = onQuickCallClick,
-                    onSettingsClick = onSettingsClick
-                )
-            }
-
-            item {
-                TabRow(selectedTabIndex = selectedTabIndex) {
-                    Tab(
-                        selected = selectedTabIndex == 0,
-                        onClick = { selectedTabIndex = 0 },
-                        text = { Text("Lịch sử nhật ký", fontWeight = FontWeight.Bold) }
-                    )
-                    Tab(
-                        selected = selectedTabIndex == 1,
-                        onClick = { selectedTabIndex = 1 },
-                        text = { Text("Tủ thuốc", fontWeight = FontWeight.Bold) }
-                    )
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize(),
+                contentPadding = PaddingValues(18.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                if (uiState.isLoading || uiState.isSaving) {
+                    item { androidx.compose.material3.LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
                 }
-            }
-
-            if (selectedTabIndex == 0) {
+                if (uiState.cabinetSyncPending) {
+                    item { Text("Tủ thuốc đang chờ đồng bộ.") }
+                }
+                uiState.errorMessage?.let { message ->
+                    item { Column { Text(message, color = Color(0xFFB71C1C))
+                        TextButton(onClick = viewModel::retry) { Text("Thử tải lại") }
+                    } }
+                }
                 item {
-                    TextButton(onClick = {
-                        val date = LocalDate.ofEpochDay(uiState.selectedDateEpochDay)
-                        android.app.DatePickerDialog(context, { _, year, month, day ->
-                            viewModel.setSelectedDate(LocalDate.of(year, month + 1, day).toEpochDay())
-                        }, date.year, date.monthValue - 1, date.dayOfMonth).apply {
-                            datePicker.maxDate = System.currentTimeMillis()
-                        }.show()
-                    }) { Text("Chọn ngày xem lịch sử") }
-                    DateNavigationHeader(
-                        selectedEpochDay = uiState.selectedDateEpochDay,
-                        onPrevDay = { viewModel.setSelectedDate(uiState.selectedDateEpochDay - 1) },
-                        onNextDay = { viewModel.setSelectedDate(uiState.selectedDateEpochDay + 1) },
-                        onResetToday = { viewModel.setSelectedDate(LocalDate.now().toEpochDay()) }
+                    DashboardHeader(
+                        pairCode = pairCode,
+                        onQuickCallClick = onQuickCallClick,
+                        onSettingsClick = onSettingsClick
                     )
                 }
 
-                if (!uiState.isLoading && uiState.errorMessage == null && uiState.doseLogs.isEmpty()) {
-                    item {
-                        EmptyDashboardMessage(epochDay = uiState.selectedDateEpochDay)
+                item {
+                    TabRow(selectedTabIndex = selectedTabIndex) {
+                        Tab(
+                            selected = selectedTabIndex == 0,
+                            onClick = { onTabChange(false) },
+                            text = { Text("Lịch & nhật ký", fontWeight = FontWeight.Bold) }
+                        )
+                        Tab(
+                            selected = selectedTabIndex == 1,
+                            onClick = { onTabChange(true) },
+                            text = { Text("Tủ thuốc", fontWeight = FontWeight.Bold) }
+                        )
                     }
                 }
 
-                items(
-                    items = uiState.doseLogs,
-                    key = { "${it.dateEpochDay}_${it.scheduleId}" }
-                ) { doseLog ->
-                    CaregiverDoseCard(doseLog = doseLog)
-                }
-            } else {
-                if (!uiState.isLoading && uiState.errorMessage == null && uiState.medicines.isEmpty()) {
+                if (selectedTabIndex == 0) {
                     item {
-                        EmptyMedicineCabinetMessage()
+                        TextButton(onClick = {
+                            val date = LocalDate.ofEpochDay(uiState.selectedDateEpochDay)
+                            android.app.DatePickerDialog(context, { _, year, month, day ->
+                                viewModel.setSelectedDate(LocalDate.of(year, month + 1, day).toEpochDay())
+                            }, date.year, date.monthValue - 1, date.dayOfMonth).show()
+                        }) { Text("Chọn ngày xem lịch thuốc") }
+                        DateNavigationHeader(
+                            selectedEpochDay = uiState.selectedDateEpochDay,
+                            onPrevDay = { viewModel.setSelectedDate(uiState.selectedDateEpochDay - 1) },
+                            onNextDay = { viewModel.setSelectedDate(uiState.selectedDateEpochDay + 1) },
+                            onResetToday = { viewModel.setSelectedDate(LocalDate.now().toEpochDay()) }
+                        )
                     }
-                }
 
-                items(
-                    items = uiState.medicines,
-                    key = { it.id }
-                ) { medicine ->
-                    MedicineCabinetCard(
-                        medicine = medicine,
-                        onDeleteClick = { medicineToDelete = medicine }
-                    )
+                    val isPast = uiState.selectedDateEpochDay < LocalDate.now().toEpochDay()
+                    val unconfirmed = if (isPast) "Đã quên (chưa xác nhận)" else "Chưa ghi nhận uống thuốc"
+                    val isFuture = uiState.selectedDateEpochDay > LocalDate.now().toEpochDay()
+                    if (isFuture) {
+                        item {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("LỊCH DỰ KIẾN", color = Color(0xFF0D47A1), fontWeight = FontWeight.Bold)
+                                Text("Dựa trên lịch thuốc hiện tại. Ngày tương lai chưa có trạng thái đã uống/chưa uống.")
+                                OutlinedButton(onClick = onManualMedicineClick) { Text("Tạo lịch từ ngày đang chọn") }
+                            }
+                        }
+                        if (!uiState.isLoading && uiState.errorMessage == null && uiState.plannedDoses.isEmpty()) {
+                            item { Text("Chưa có lịch thuốc dự kiến cho ngày này.", modifier = Modifier.padding(12.dp)) }
+                        }
+                        items(uiState.plannedDoses, key = { it.key }) { dose ->
+                            DoseSummaryCard(medicineName = dose.medicineName, dosage = dose.dosage,
+                                instruction = dose.instruction, reminderTime = dose.reminderTime,
+                                statusText = if (dose.isAsNeeded) "Dự kiến · Chỉ dùng khi cần" else "Lịch dự kiến",
+                                isTaken = false, isPlanned = true)
+                        }
+                    }
+                    if (!isFuture && !uiState.isLoading && uiState.errorMessage == null &&
+                        uiState.doseLogs.isEmpty() && uiState.plannedDoses.isEmpty()) {
+                        item {
+                            EmptyDashboardMessage(epochDay = uiState.selectedDateEpochDay)
+                        }
+                    }
+
+                    items(
+                        items = uiState.doseLogs,
+                        key = { "${it.dateEpochDay}_${it.scheduleId}" }
+                    ) { doseLog ->
+                        DoseSummaryCard(medicineName = doseLog.medicineName, dosage = doseLog.dosage,
+                            instruction = doseLog.instruction, reminderTime = doseLog.reminderTime,
+                            statusText = if (doseLog.isTaken) "Đã uống lúc ${doseLog.takenTimestamp.formatTime()}" else unconfirmed,
+                            isTaken = doseLog.isTaken)
+                    }
+                    if (!isFuture) {
+                        items(uiState.plannedDoses, key = { it.key }) { dose ->
+                            DoseSummaryCard(medicineName = dose.medicineName, dosage = dose.dosage,
+                                instruction = dose.instruction, reminderTime = dose.reminderTime,
+                                statusText = unconfirmed, isTaken = false)
+                        }
+                    }
+                } else {
+                    if (!uiState.isLoading && uiState.errorMessage == null && uiState.medicines.isEmpty()) {
+                        item {
+                            EmptyMedicineCabinetMessage()
+                        }
+                    }
+
+                    items(
+                        items = uiState.medicines,
+                        key = { it.id }
+                    ) { medicine ->
+                        MedicineCabinetCard(
+                            medicine = medicine,
+                            onDeleteClick = { medicineToDelete = medicine }
+                        )
+                    }
                 }
             }
         }
@@ -353,7 +395,7 @@ private fun DateNavigationHeader(
                 }
             }
 
-            IconButton(onClick = onNextDay, enabled = selectedEpochDay < todayEpochDay) {
+            IconButton(onClick = onNextDay) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowForward,
                     contentDescription = "Ngày sau"
@@ -364,15 +406,10 @@ private fun DateNavigationHeader(
 }
 
 @Composable
-private fun CaregiverDoseCard(doseLog: RemoteDoseLog) {
-    val isTaken = doseLog.isTaken
-    val background = if (isTaken) Color(0xFFE8F5E9) else Color(0xFFFFF8E1)
-    val accent = if (isTaken) Color(0xFF2E7D32) else Color(0xFFF9A825)
-    val statusText = if (isTaken) {
-        "Đã uống lúc ${doseLog.takenTimestamp.formatTime()}"
-    } else {
-        "Chưa ghi nhận uống thuốc"
-    }
+private fun DoseSummaryCard(medicineName: String, dosage: String, instruction: String,
+                            reminderTime: String, statusText: String, isTaken: Boolean, isPlanned: Boolean = false) {
+    val background = when { isPlanned -> Color(0xFFE3F2FD); isTaken -> Color(0xFFE8F5E9); else -> Color(0xFFFFF8E1) }
+    val accent = when { isPlanned -> Color(0xFF0D47A1); isTaken -> Color(0xFF2E7D32); else -> Color(0xFFF9A825) }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -394,7 +431,7 @@ private fun CaregiverDoseCard(doseLog: RemoteDoseLog) {
                     modifier = Modifier.size(32.dp)
                 )
                 Text(
-                    text = doseLog.reminderTime,
+                    text = reminderTime,
                     color = Color(0xFF101010),
                     fontSize = 24.sp,
                     fontWeight = FontWeight.ExtraBold
@@ -404,7 +441,7 @@ private fun CaregiverDoseCard(doseLog: RemoteDoseLog) {
             Spacer(modifier = Modifier.height(10.dp))
 
             Text(
-                text = doseLog.medicineName,
+                text = medicineName,
                 color = Color(0xFF101010),
                 fontSize = 22.sp,
                 lineHeight = 28.sp,
@@ -414,7 +451,7 @@ private fun CaregiverDoseCard(doseLog: RemoteDoseLog) {
             Spacer(modifier = Modifier.height(4.dp))
 
             Text(
-                text = "${doseLog.dosage} - ${doseLog.instruction}",
+                text = "$dosage - $instruction",
                 color = Color(0xFF263238),
                 fontSize = 17.sp,
                 lineHeight = 24.sp,
@@ -473,6 +510,11 @@ private fun MedicineCabinetCard(
                     color = Color(0xFF263238),
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = if (medicine.activeIngredients.isEmpty()) "Hoạt chất INN: chưa xác định"
+                    else "INN: ${medicine.activeIngredients.joinToString(", ")}",
+                    color = Color(0xFF455A64), fontSize = 15.sp
                 )
                 Text(
                     text = medicine.instruction,

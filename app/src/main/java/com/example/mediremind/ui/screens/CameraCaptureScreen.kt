@@ -8,7 +8,6 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
-import android.provider.MediaStore
 import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,6 +40,10 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -63,6 +66,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.example.mediremind.data.ai.ParsedMedicineUiModel
 import com.example.mediremind.data.ai.PrescriptionParser
+import com.example.mediremind.data.ai.GeminiSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -80,7 +84,11 @@ fun CameraCaptureScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
-    val parser = remember { PrescriptionParser() }
+    val settings = remember { GeminiSettings(context.applicationContext) }
+    val parser = remember { PrescriptionParser(settings::apiKey) }
+    var showAiSettings by remember { mutableStateOf(settings.apiKey().isBlank()) }
+    var apiKeyInput by remember { mutableStateOf("") }
+    var settingsError by remember { mutableStateOf<String?>(null) }
     val imageCapture = remember {
         ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
@@ -99,6 +107,10 @@ fun CameraCaptureScreen(
     fun scan(bitmap: Bitmap?) {
         if (isParsing) return
         lastBitmap = bitmap
+        if (settings.apiKey().isBlank()) {
+            showAiSettings = true
+            return
+        }
         coroutineScope.launch {
             parseBitmap(bitmap, parser, { isParsing = it }, { errorMessage = it }, onParsedMedicines)
         }
@@ -204,7 +216,9 @@ fun CameraCaptureScreen(
                     fontWeight = FontWeight.ExtraBold,
                     textAlign = TextAlign.Center
                 )
-                Spacer(modifier = Modifier.size(48.dp))
+                TextButton(onClick = { showAiSettings = true }, enabled = !isParsing) {
+                    Text("AI", color = Color.White)
+                }
             }
 
             Column(
@@ -277,7 +291,11 @@ fun CameraCaptureScreen(
                                         outputFileResults: ImageCapture.OutputFileResults
                                     ) {
                                         coroutineScope.launch {
-                                            scan(withContext(Dispatchers.IO) { BitmapFactory.decodeFile(outputFile.absolutePath) })
+                                            val bitmap = withContext(Dispatchers.IO) {
+                                                try { loadBitmapFromUri(context, Uri.fromFile(outputFile)) }
+                                                finally { outputFile.delete() }
+                                            }
+                                            scan(bitmap)
                                         }
                                     }
 
@@ -327,6 +345,46 @@ fun CameraCaptureScreen(
             }
         }
     }
+    if (showAiSettings) {
+        AlertDialog(
+            onDismissRequest = { showAiSettings = false; apiKeyInput = ""; settingsError = null },
+            title = { Text("Kết nối Gemini AI") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Nhập API key từ Google AI Studio. Ảnh đơn thuốc sẽ được gửi đến Google để đọc tên thuốc và cách dùng. Bạn cần kiểm tra kết quả trước khi lưu.")
+                    TextButton(onClick = {
+                        runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
+                            Uri.parse("https://aistudio.google.com/apikey"))) }
+                    }) { Text("Lấy API key từ Google AI Studio") }
+                    OutlinedTextField(
+                        value = apiKeyInput,
+                        onValueChange = { apiKeyInput = it; settingsError = null },
+                        label = { Text("Gemini API key") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        isError = settingsError != null,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    settingsError?.let { Text(it, color = androidx.compose.material3.MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = apiKeyInput.isNotBlank(), onClick = {
+                    try {
+                        settings.saveApiKey(apiKeyInput)
+                        apiKeyInput = ""
+                        settingsError = null
+                        errorMessage = null
+                        showAiSettings = false
+                        lastBitmap?.let { scan(it) }
+                    } catch (failure: Exception) {
+                        settingsError = "Không lưu được API key. Vui lòng thử lại."
+                    }
+                }) { Text("Lưu và tiếp tục") }
+            },
+            dismissButton = { TextButton(onClick = { showAiSettings = false; apiKeyInput = ""; settingsError = null }) { Text("Đóng") } }
+        )
+    }
 }
 
 private suspend fun parseBitmap(
@@ -361,10 +419,15 @@ private suspend fun parseBitmap(
             detail.contains("429") || detail.contains("quota") -> "Gemini đã hết hạn mức hoặc đang nhận quá nhiều yêu cầu. Chờ một lúc rồi thử lại hoặc nhập thủ công."
             detail.contains("api key") || detail.contains("403") || detail.contains("401") -> "Gemini từ chối truy cập. Cần kiểm tra khóa API; bạn vẫn có thể nhập thuốc thủ công."
             detail.contains("404") || detail.contains("not found") -> "Mô hình Gemini không khả dụng. Cần cập nhật cấu hình AI; bạn vẫn có thể nhập thuốc thủ công."
+            detail.contains("không tìm thấy thuốc") -> "AI chưa đọc được thuốc nào từ ảnh. Vui lòng chụp lại đơn rõ hơn."
             error is java.io.IOException -> error.userMessage()
             else -> "Không đọc được đơn thuốc từ Gemini. Kiểm tra mạng, thử ảnh rõ hơn hoặc nhập thủ công."
         })
     }
+    } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+        onError("Gemini phản hồi quá lâu. Vui lòng thử quét lại ảnh.")
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
     } catch (failure: Exception) { onError(failure.userMessage()) }
     finally { onLoadingChange(false) }
 }
@@ -373,10 +436,44 @@ private fun loadBitmapFromUri(context: Context, uri: Uri): Bitmap? {
     return runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val source = ImageDecoder.createSource(context.contentResolver, uri)
-            ImageDecoder.decodeBitmap(source)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val maxSide = maxOf(info.size.width, info.size.height)
+                if (maxSide > 2400) {
+                    val ratio = 2400f / maxSide
+                    decoder.setTargetSize((info.size.width * ratio).toInt().coerceAtLeast(1),
+                        (info.size.height * ratio).toInt().coerceAtLeast(1))
+                }
+            }
         } else {
-            @Suppress("DEPRECATION")
-            MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            val options = BitmapFactory.Options().apply {
+                while (maxOf(bounds.outWidth, bounds.outHeight) / inSampleSize > 2400) inSampleSize *= 2
+            }
+            val bitmap = context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, options)
+            } ?: return null
+            val orientation = runCatching {
+                context.contentResolver.openInputStream(uri)?.use {
+                    android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)
+                } ?: 1
+            }.getOrDefault(1)
+            val matrix = android.graphics.Matrix().apply {
+                when (orientation) {
+                    2 -> setScale(-1f, 1f)
+                    3 -> setRotate(180f)
+                    4 -> setScale(1f, -1f)
+                    5 -> { setRotate(90f); postScale(-1f, 1f) }
+                    6 -> setRotate(90f)
+                    7 -> { setRotate(-90f); postScale(-1f, 1f) }
+                    8 -> setRotate(-90f)
+                }
+            }
+            if (matrix.isIdentity) bitmap else {
+                Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                    .also { if (it !== bitmap) bitmap.recycle() }
+            }
         }
     }.getOrNull()
 }

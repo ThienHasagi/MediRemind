@@ -70,7 +70,8 @@ interface MedicineDao {
             medicines.instruction AS instruction,
             schedules.reminderTime AS reminderTime,
             medicines.repeatType AS repeatType,
-            medicines.startDateEpochDay AS startDateEpochDay
+            medicines.startDateEpochDay AS startDateEpochDay,
+            medicines.createdAt AS createdAt
         FROM schedules
         INNER JOIN medicines ON medicines.id = schedules.medicineId
         WHERE schedules.isActive = 1
@@ -130,6 +131,8 @@ interface MedicineDao {
                     repeatType = medicine.repeatType,
                     startDateEpochDay = medicine.startDateEpochDay,
                     notes = medicine.notes,
+                    activeIngredientsJson = medicine.activeIngredientsJson,
+                    ingredientStatus = medicine.ingredientStatus,
                     createdAt = medicine.createdAt
                 )
                 updateMedicine(updatedMedicine)

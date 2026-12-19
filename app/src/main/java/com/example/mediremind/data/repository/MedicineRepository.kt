@@ -7,6 +7,8 @@ import com.example.mediremind.data.local.MedicineEntity
 import com.example.mediremind.data.remote.FirestoreMedicineModel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import com.example.mediremind.data.remote.RemoteDoseLog
 import java.time.LocalDate
 
@@ -15,18 +17,20 @@ class MedicineRepository(
     private val doseLogDao: DoseLogDao,
     private val alarmScheduler: AlarmScheduler? = null
 ) {
-    /** Replays saved confirmations, including doses recorded from notifications on earlier days. */
-    suspend fun savedHistory(pairCode: String): List<RemoteDoseLog> {
-        val schedules = medicineDao.getActiveSchedules().associateBy { it.scheduleId }
-        return doseLogDao.getTakenHistory().mapNotNull { log ->
-            val schedule = schedules[log.scheduleId] ?: return@mapNotNull null
-            RemoteDoseLog(pairCode = pairCode, scheduleId = log.scheduleId,
-                medicineId = log.medicineId, medicineName = schedule.medicineName,
-                dateEpochDay = log.dateEpochDay, isTaken = true, takenTime = "",
-                timestamp = log.takenTimestamp ?: 0L, takenTimestamp = log.takenTimestamp,
-                dosage = schedule.dosage, instruction = schedule.instruction,
-                reminderTime = schedule.reminderTime)
-        }
+    fun observeNextPendingDoseLog(pairCode: String): Flow<RemoteDoseLog?> =
+        doseLogDao.observeNextPendingDoseLog().map { log ->
+            log?.let {
+                RemoteDoseLog(pairCode = pairCode, scheduleId = it.scheduleId,
+                    medicineId = it.medicineId, medicineName = it.medicineName,
+                    dateEpochDay = it.dateEpochDay, isTaken = true, takenTime = "",
+                    timestamp = it.takenTimestamp ?: 0L, takenTimestamp = it.takenTimestamp,
+                    dosage = it.dosage, instruction = it.instruction, reminderTime = it.reminderTime,
+                    remoteMedicineId = it.remoteMedicineId.orEmpty())
+            }
+        }.distinctUntilChanged()
+
+    suspend fun markDoseLogUploaded(log: RemoteDoseLog) {
+        doseLogDao.markUploaded(log.scheduleId, log.dateEpochDay, log.takenTimestamp)
     }
 
     fun observeTodayDoses(
@@ -105,6 +109,7 @@ class MedicineRepository(
             dateEpochDay = dateEpochDay,
             takenTimestamp = takenTimestamp
         )
+        alarmScheduler?.rescheduleAll()
     }
 
     suspend fun markDoseNotTaken(
@@ -160,14 +165,20 @@ class MedicineRepository(
                     repeatType = remoteMedicine.repeatType,
                     startDateEpochDay = remoteMedicine.startDateEpochDay,
                     notes = remoteMedicine.notes,
+                    activeIngredientsJson = org.json.JSONArray(remoteMedicine.activeIngredients).toString(),
+                    ingredientStatus = remoteMedicine.ingredientStatus,
                     createdAt = remoteMedicine.createdAt
                 ) to times
             }
 
-        // Cancel removed/changed alarms before their IDs disappear from the database.
-        medicineDao.getActiveSchedules().forEach { alarmScheduler?.cancel(it.scheduleId) }
+        val previousScheduleIds = if (alarmScheduler != null) medicineDao.getActiveSchedules().map { it.scheduleId }.toSet()
+            else emptySet()
         medicineDao.replaceRemoteMedicines(medicinesWithTimes)
-        alarmScheduler?.rescheduleAll()
+        if (alarmScheduler != null) {
+            val currentScheduleIds = medicineDao.getActiveSchedules().map { it.scheduleId }.toSet()
+            (previousScheduleIds - currentScheduleIds).forEach(alarmScheduler::cancel)
+            alarmScheduler.rescheduleAll()
+        }
     }
 
     private fun isScheduleActiveOnDate(

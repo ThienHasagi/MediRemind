@@ -5,6 +5,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import java.io.IOException
 
+internal fun Throwable.isTemporaryFirestoreFailure(): Boolean =
+    this is FirebaseFirestoreException && (code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+        code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED)
+
 fun Throwable.userMessage(): String {
     if (this is TimeoutCancellationException) return "Kết nối quá lâu. Kiểm tra mạng rồi thử lại."
     if (this is CancellationException) throw this

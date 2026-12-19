@@ -8,9 +8,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
+import com.example.mediremind.data.local.ActiveSchedule
 import com.example.mediremind.data.local.AppDatabase
 import com.example.mediremind.receiver.AlarmReceiver
 import com.example.mediremind.data.repository.Recurrence
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -65,29 +68,54 @@ class AndroidAlarmScheduler(
     }
 
     override fun cancel(scheduleId: Long) {
+        // Cancel legacy identities too when upgrading from an older app version.
         alarmManager.cancel(pendingIntent(scheduleId, emptyAlarmIntent(scheduleId)))
+        alarmManager.cancel(pendingIntent(scheduleId, alarmIntent(scheduleId, AlarmReceiver.ACTION_ALARM_TRIGGER)))
+        alarmManager.cancel(pendingIntent(scheduleId, alarmIntent(scheduleId, AlarmReceiver.ACTION_PRE_REMINDER)))
     }
 
     override suspend fun rescheduleAll() {
-        database.medicineDao().getActiveSchedules().forEach { schedule ->
-            cancel(schedule.scheduleId)
-            val time = runCatching { LocalTime.parse(schedule.reminderTime) }.getOrNull()
-                ?: return@forEach
-            val start = if (schedule.startDateEpochDay > 0) LocalDate.ofEpochDay(schedule.startDateEpochDay)
-                else LocalDate.now()
-            val next = Recurrence.next(schedule.repeatType, start, time, LocalDateTime.now())
-                ?: return@forEach
-            scheduleAt(
-                scheduleId = schedule.scheduleId,
-                medicineId = schedule.medicineId,
-                medicineName = schedule.medicineName,
-                dosage = schedule.dosage,
-                instruction = schedule.instruction,
-                triggerAtMillis = next.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli(),
-                reminderTime = schedule.reminderTime,
-                isTest = false
-            )
+        rescheduleLock.withLock {
+            PendingDoseReminders.refresh(context, database)
+            database.medicineDao().getActiveSchedules().forEach { reschedule(it) }
         }
+    }
+
+    suspend fun rescheduleAfterAlarm(scheduleId: Long) {
+        rescheduleLock.withLock {
+            PendingDoseReminders.refresh(context, database)
+            // Other alarms may be firing this minute too.
+            database.medicineDao().getActiveSchedules().firstOrNull { it.scheduleId == scheduleId }?.let { reschedule(it) }
+        }
+    }
+
+    private suspend fun reschedule(schedule: ActiveSchedule) {
+        val time = runCatching { LocalTime.parse(schedule.reminderTime) }.getOrNull()
+        if (time == null) {
+            cancel(schedule.scheduleId)
+            return
+        }
+        val now = LocalDateTime.now()
+        val start = DoseReminderPolicy.startDate(schedule, now.toLocalDate())
+        var next = Recurrence.next(schedule.repeatType, start, time, now)
+        while (next != null && database.doseLogDao().getDoseLog(schedule.scheduleId, next.toLocalDate().toEpochDay())?.isTaken == true) {
+            next = Recurrence.next(schedule.repeatType, start, time, next)
+        }
+        if (next == null) {
+            cancel(schedule.scheduleId)
+            return
+        }
+        // Replacing the same pending intent updates future alarms without a cancel/recreate gap.
+        scheduleAt(
+            scheduleId = schedule.scheduleId,
+            medicineId = schedule.medicineId,
+            medicineName = schedule.medicineName,
+            dosage = schedule.dosage,
+            instruction = schedule.instruction,
+            triggerAtMillis = next.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli(),
+            reminderTime = schedule.reminderTime,
+            isTest = false
+        )
     }
 
     private fun scheduleAt(
@@ -102,8 +130,9 @@ class AndroidAlarmScheduler(
     ) {
         if (!canScheduleExactAlarms()) return
 
-        val intent = Intent(context, AlarmReceiver::class.java).apply {
-            action = AlarmReceiver.ACTION_ALARM_TRIGGER
+        alarmManager.cancel(pendingIntent(scheduleId, emptyAlarmIntent(scheduleId)))
+
+        val intent = alarmIntent(scheduleId, AlarmReceiver.ACTION_ALARM_TRIGGER).apply {
             putExtra(AlarmReceiver.EXTRA_SCHEDULE_ID, scheduleId)
             putExtra(AlarmReceiver.EXTRA_MEDICINE_ID, medicineId)
             putExtra(AlarmReceiver.EXTRA_MEDICINE_NAME, medicineName)
@@ -111,13 +140,24 @@ class AndroidAlarmScheduler(
             putExtra(AlarmReceiver.EXTRA_INSTRUCTION, instruction)
             putExtra(AlarmReceiver.EXTRA_REMINDER_TIME, reminderTime)
             putExtra(AlarmReceiver.EXTRA_IS_TEST, isTest)
+            putExtra(AlarmReceiver.EXTRA_DUE_AT_MILLIS, triggerAtMillis)
         }
 
-        alarmManager.setExactAndAllowWhileIdle(
-            AlarmManager.RTC_WAKEUP,
-            triggerAtMillis,
-            pendingIntent(scheduleId, intent)
-        )
+        // User-visible alarm clocks are exempt from Doze's allow-while-idle quota.
+        // Keep both the pre-reminder and the due alarm reliable in Doze.
+        val open = PendingIntent.getActivity(context, 0,
+            Intent(context, com.example.mediremind.MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        alarmManager.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAtMillis, open), pendingIntent(scheduleId, intent))
+        val preAt = if (!isTest && reminderTime != null) PreDoseReminder.triggerAt(triggerAtMillis, System.currentTimeMillis()) else null
+        if (preAt != null) {
+            val preIntent = Intent(intent).apply {
+                action = AlarmReceiver.ACTION_PRE_REMINDER
+                data = identity(scheduleId, AlarmReceiver.ACTION_PRE_REMINDER)
+            }
+            alarmManager.setAlarmClock(AlarmManager.AlarmClockInfo(preAt, open), pendingIntent(scheduleId, preIntent))
+        } else {
+            alarmManager.cancel(pendingIntent(scheduleId, alarmIntent(scheduleId, AlarmReceiver.ACTION_PRE_REMINDER)))
+        }
     }
 
     private fun pendingIntent(scheduleId: Long, intent: Intent): PendingIntent {
@@ -134,6 +174,15 @@ class AndroidAlarmScheduler(
             action = AlarmReceiver.ACTION_ALARM_TRIGGER
             putExtra(AlarmReceiver.EXTRA_SCHEDULE_ID, scheduleId)
         }
+    }
+
+    private fun identity(scheduleId: Long, action: String) = android.net.Uri.Builder()
+        .scheme("mediremind").authority("alarm").appendPath(action).appendPath(scheduleId.toString()).build()
+
+    private fun alarmIntent(scheduleId: Long, action: String) = Intent(context, AlarmReceiver::class.java).apply {
+        this.action = action
+        data = identity(scheduleId, action)
+        putExtra(AlarmReceiver.EXTRA_SCHEDULE_ID, scheduleId)
     }
 
     private fun canScheduleExactAlarms(): Boolean {
@@ -158,5 +207,9 @@ class AndroidAlarmScheduler(
             .atZone(ZoneId.systemDefault())
             .toInstant()
             .toEpochMilli()
+    }
+
+    private companion object {
+        val rescheduleLock = Mutex()
     }
 }

@@ -1,5 +1,6 @@
 package com.example.mediremind.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -24,7 +25,8 @@ import androidx.room.PrimaryKey
     indices = [
         Index("medicineId"),
         Index("scheduleId"),
-        Index(value = ["scheduleId", "dateEpochDay"], unique = true)
+        Index(value = ["scheduleId", "dateEpochDay"], unique = true),
+        Index(value = ["isTaken", "uploaded", "dateEpochDay", "takenTimestamp"])
     ]
 )
 data class DoseLogEntity(
@@ -34,5 +36,6 @@ data class DoseLogEntity(
     val scheduleId: Long,
     val dateEpochDay: Long,
     val isTaken: Boolean,
-    val takenTimestamp: Long?
+    val takenTimestamp: Long?,
+    @ColumnInfo(defaultValue = "0") val uploaded: Boolean = false
 )

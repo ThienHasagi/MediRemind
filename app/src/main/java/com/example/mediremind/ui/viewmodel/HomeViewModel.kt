@@ -4,7 +4,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.mediremind.data.remote.FirestoreRepository
-import com.example.mediremind.data.remote.RemoteDoseLog
 import com.example.mediremind.data.repository.MedicineRepository
 import com.example.mediremind.data.repository.TodayDose
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,17 +14,20 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.Locale
+import com.example.mediremind.data.isTemporaryFirestoreFailure
 import com.example.mediremind.data.userMessage
-import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class HomeViewModel(
@@ -33,8 +35,10 @@ class HomeViewModel(
     private val firestoreRepository: FirestoreRepository? = null
 ) : ViewModel() {
     private val day = MutableStateFlow(LocalDate.now().toEpochDay())
-    private val todayEpochDay get() = day.value
     private val error = MutableStateFlow<String?>(null)
+    private data class RefreshState(val inProgress: Boolean = false, val completed: Int = 0)
+    private val refresh = MutableStateFlow(RefreshState())
+    private val waitingForDoseSync = MutableStateFlow(false)
     private var syncPairCode = ""
     private var uploadJob: Job? = null
     init {
@@ -48,17 +52,25 @@ class HomeViewModel(
     }
     private val optimisticTakenIds = MutableStateFlow<Set<Long>>(emptySet())
     private var currentDoses: Map<Long, DoseUiItem> = emptyMap()
+    private var displayedEpochDay = day.value
     private var remoteMedicineSyncJob: Job? = null
 
     val uiState: StateFlow<HomeUiState> = combine(
-        day.flatMapLatest { repository.observeTodayDoses(it) },
+        day.flatMapLatest { date -> repository.observeTodayDoses(date).map { date to it } },
         optimisticTakenIds,
-        error
-    ) { doses, optimisticIds, message ->
+        error,
+        refresh,
+        waitingForDoseSync
+    ) { (date, doses), optimisticIds, message, reloading, isWaitingForSync ->
             val uiItems = doses.map { it.toUiItem(optimisticIds) }
                 .sortedBy { it.reminderTime }
 
+            val confirmed = doses.filter { it.isTaken }.map { it.doseId }
+            if (confirmed.any { it in optimisticTakenIds.value }) {
+                optimisticTakenIds.value = optimisticTakenIds.value - confirmed.toSet()
+            }
             currentDoses = uiItems.associateBy { it.doseId }
+            displayedEpochDay = date
             val regularItems = uiItems.filterNot { it.isAsNeeded }
             val asNeededItems = uiItems.filter { it.isAsNeeded }
 
@@ -68,7 +80,10 @@ class HomeViewModel(
                 eveningDoses = regularItems.filter { it.localTime() == null || it.localTime()?.let { time -> time !in morningRange && time !in afternoonRange } == true },
                 asNeededDoses = asNeededItems,
                 isLoading = false,
-                errorMessage = message
+                errorMessage = message,
+                isRefreshing = reloading.inProgress,
+                successfulRefreshes = reloading.completed,
+                waitingForDoseSync = isWaitingForSync
             )
         }
         .stateIn(
@@ -81,60 +96,72 @@ class HomeViewModel(
         val dose = currentDoses[doseId] ?: return
         if (dose.isTaken) return
         if (doseId in optimisticTakenIds.value) return
-        uploadJob?.cancel()
-
+        val date = displayedEpochDay
         optimisticTakenIds.value = optimisticTakenIds.value + doseId
+        if (pairCode.isNotBlank()) startRemoteMedicineSync(pairCode)
         viewModelScope.launch {
             try {
-            val takenAt = System.currentTimeMillis()
-            repository.markDoseTaken(
-                medicineId = dose.medicineId,
-                scheduleId = dose.scheduleId,
-                dateEpochDay = todayEpochDay,
-                takenTimestamp = takenAt
-            )
-            syncDoseToFirestore(
-                dose = dose.copy(isTaken = true, takenTimestamp = takenAt),
-                pairCode = pairCode
-            )
-            } catch (failure: Exception) { error.value = failure.userMessage() }
-            finally { optimisticTakenIds.value = optimisticTakenIds.value - doseId }
+                withContext(Dispatchers.IO) {
+                    repository.markDoseTaken(dose.medicineId, dose.scheduleId, date)
+                }
+            } catch (failure: Exception) {
+                optimisticTakenIds.value = optimisticTakenIds.value - doseId
+                error.value = failure.userMessage()
+            }
         }
     }
 
-    fun syncVisibleDosesToFirestore(pairCode: String) {
-        if (pairCode.isBlank()) return
-
-        val doses = currentDoses.values.toList()
+    private fun startDoseUploads(pairCode: String, remote: FirestoreRepository) {
         if (uploadJob?.isActive == true) return
         uploadJob = viewModelScope.launch {
-            doses.forEach { dose ->
-                syncDoseToFirestore(dose = currentDoses[dose.doseId] ?: dose, pairCode = pairCode)
-            }
             try {
-                withTimeout(20_000) {
-                    repository.savedHistory(pairCode).forEach { log ->
-                        firestoreRepository?.syncDoseLog(pairCode, log)
+                repository.observeNextPendingDoseLog(pairCode).filterNotNull().collect { log ->
+                    coroutineScope {
+                        val showWaiting = launch {
+                            delay(3_000)
+                            waitingForDoseSync.value = true
+                        }
+                        try {
+                            // Keep this write pending until Firestore acknowledges it, including after reconnect.
+                            while (true) {
+                                try {
+                                    remote.syncDoseLog(pairCode, log)
+                                    break
+                                } catch (failure: Exception) {
+                                    if (!failure.isTemporaryFirestoreFailure()) throw failure
+                                    delay(3_000)
+                                }
+                            }
+                            repository.markDoseLogUploaded(log)
+                        } finally {
+                            showWaiting.cancel()
+                            waitingForDoseSync.value = false
+                        }
                     }
                 }
             } catch (failure: Exception) {
-                error.value = failure.userMessage() + " Lịch sử trên máy vẫn được giữ; bấm Thử lại để đồng bộ."
+                error.value = failure.userMessage() + " Xác nhận đã lưu trên máy. Bấm Thử lại để gửi sang máy Con cái."
             }
         }
     }
 
     fun startRemoteMedicineSync(pairCode: String) {
-        if (pairCode.isBlank() || firestoreRepository == null) return
-        if (remoteMedicineSyncJob?.isActive == true && syncPairCode == pairCode) return
-        remoteMedicineSyncJob?.cancel()
-        syncPairCode = pairCode
+        val code = pairCode.trim().uppercase()
+        if (code.isBlank() || firestoreRepository == null) return
+        if (syncPairCode != code) {
+            stopRemoteMedicineSync()
+            syncPairCode = code
+        }
+        if (remoteMedicineSyncJob?.isActive == true || refresh.value.inProgress) return
 
-        remoteMedicineSyncJob = viewModelScope.launch(Dispatchers.IO) {
+        remoteMedicineSyncJob = viewModelScope.launch {
             try {
-            firestoreRepository.observeMedicines(pairCode, protectLocalData = true).collect { remoteMedicines ->
-                repository.syncRemoteMedicines(remoteMedicines)
-            }
-            } catch (failure: Exception) {
+                firestoreRepository.observeMedicines(code, protectLocalData = true).collect { remoteMedicines ->
+                    withContext(Dispatchers.IO) { repository.syncRemoteMedicines(remoteMedicines) }
+                    startDoseUploads(code, firestoreRepository)
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) {
                 error.value = failure.userMessage() + " Lịch đã lưu trên máy vẫn được giữ."
             }
         }
@@ -142,7 +169,9 @@ class HomeViewModel(
 
     fun stopRemoteMedicineSync() {
         remoteMedicineSyncJob?.cancel()
+        remoteMedicineSyncJob = null
         uploadJob?.cancel()
+        uploadJob = null
         syncPairCode = ""
     }
 
@@ -151,7 +180,39 @@ class HomeViewModel(
         remoteMedicineSyncJob?.cancel()
         remoteMedicineSyncJob = null
         startRemoteMedicineSync(pairCode)
-        syncVisibleDosesToFirestore(pairCode)
+    }
+
+    fun refreshFromServer(pairCode: String) {
+        val code = pairCode.trim().uppercase()
+        if (refresh.value.inProgress) return
+        if (code.isBlank()) {
+            error.value = "Chưa có mã ghép đôi."
+            return
+        }
+        refresh.value = refresh.value.copy(inProgress = true)
+        error.value = null
+        val listener = remoteMedicineSyncJob
+        val pairedWhenRequested = syncPairCode
+        viewModelScope.launch {
+            try {
+                withTimeout(20_000) {
+                    listener?.cancelAndJoin()
+                    val remote = requireNotNull(firestoreRepository) { "Firebase chưa được cấu hình." }
+                    val medicines = remote.fetchMedicinesFromServer(code)
+                    if (syncPairCode != pairedWhenRequested) return@withTimeout
+                    withContext(Dispatchers.IO) { repository.syncRemoteMedicines(medicines) }
+                    day.value = LocalDate.now().toEpochDay()
+                    refresh.value = refresh.value.copy(completed = refresh.value.completed + 1)
+                }
+            } catch (_: TimeoutCancellationException) {
+                error.value = "Tải lại quá lâu. Lịch đã lưu vẫn được giữ."
+            } catch (failure: Exception) { error.value = failure.userMessage() }
+            finally {
+                refresh.value = refresh.value.copy(inProgress = false)
+                if (remoteMedicineSyncJob === listener) remoteMedicineSyncJob = null
+                if (syncPairCode.isNotBlank()) startRemoteMedicineSync(syncPairCode)
+            }
+        }
     }
 
     fun seedSampleData() {
@@ -179,30 +240,6 @@ class HomeViewModel(
 
     private fun DoseUiItem.localTime(): LocalTime? = runCatching { LocalTime.parse(reminderTime) }.getOrNull()
 
-    private suspend fun syncDoseToFirestore(dose: DoseUiItem, pairCode: String) {
-        if (pairCode.isBlank()) return
-        val effectiveTimestamp = dose.takenTimestamp ?: System.currentTimeMillis()
-        try { withTimeout(15_000) { firestoreRepository?.syncDoseLog(
-            pairCode = pairCode,
-            RemoteDoseLog(
-                pairCode = pairCode,
-                scheduleId = dose.scheduleId,
-                medicineName = dose.medicineName,
-                dateEpochDay = todayEpochDay,
-                isTaken = dose.isTaken,
-                takenTime = if (dose.isTaken) effectiveTimestamp.formatTakenTime() else "",
-                timestamp = effectiveTimestamp,
-                medicineId = dose.medicineId,
-                dosage = dose.dosage,
-                instruction = dose.instruction,
-                reminderTime = dose.reminderTime,
-                takenTimestamp = dose.takenTimestamp
-            )
-        ) } } catch (failure: Exception) {
-            error.value = failure.userMessage() + " Nhật ký trên máy vẫn được giữ; bấm Thử lại để đồng bộ."
-        }
-    }
-
     private val morningRange = LocalTime.of(6, 0)..LocalTime.of(11, 59)
     private val afternoonRange = LocalTime.of(12, 0)..LocalTime.of(17, 59)
     private val eveningRange = LocalTime.of(18, 0)..LocalTime.of(23, 59)
@@ -226,11 +263,4 @@ class HomeViewModel(
             }
         }
     }
-}
-
-private fun Long.formatTakenTime(): String {
-    val formatter = DateTimeFormatter
-        .ofPattern("HH:mm", Locale("vi", "VN"))
-        .withZone(ZoneId.systemDefault())
-    return formatter.format(Instant.ofEpochMilli(this))
 }
