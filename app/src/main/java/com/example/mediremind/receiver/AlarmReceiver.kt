@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
@@ -130,7 +131,8 @@ class AlarmReceiver : BroadcastReceiver() {
         )
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher)
+            .setSmallIcon(R.drawable.ic_notification_medicine)
+            .setLargeIcon(BitmapFactory.decodeResource(context.resources, R.drawable.ic_notification_art))
             .setContentTitle("ĐẾN GIỜ UỐNG THUỐC")
             .setContentText("${payload.medicineName} - ${payload.dosage}")
             .setStyle(

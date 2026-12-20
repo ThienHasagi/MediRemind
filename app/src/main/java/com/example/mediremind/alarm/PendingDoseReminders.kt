@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -104,7 +105,9 @@ object PendingDoseReminders {
         val date = Instant.ofEpochMilli(payload.dueAtMillis).atZone(ZoneId.systemDefault())
             .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm dd/MM"))
         val text = "${payload.medicineName} • ${payload.dosage} • Lịch $date. Mở app để xác nhận đã uống. Không uống gấp đôi liều."
-        val notification = NotificationCompat.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_launcher)
+        val notification = NotificationCompat.Builder(context, CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification_medicine)
+            .setLargeIcon(BitmapFactory.decodeResource(context.resources, R.drawable.ic_notification_art))
             .setContentTitle("Thuốc đến giờ / chưa xác nhận đã uống")
             .setContentText(text).setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(openApp(context, dose.key)).setCategory(NotificationCompat.CATEGORY_REMINDER)
@@ -122,7 +125,9 @@ object PendingDoseReminders {
         if (now < payload.dueAtMillis - PreDoseReminder.LEAD_MILLIS || now >= payload.dueAtMillis) return
         channel(context, PRE_CHANNEL, "Thuốc sắp đến lịch trong 30 phút")
         val text = "${payload.medicineName} • ${payload.dosage} • Uống lúc ${payload.reminderTime}"
-        val notification = NotificationCompat.Builder(context, PRE_CHANNEL).setSmallIcon(R.drawable.ic_launcher)
+        val notification = NotificationCompat.Builder(context, PRE_CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification_medicine)
+            .setLargeIcon(BitmapFactory.decodeResource(context.resources, R.drawable.ic_notification_art))
             .setContentTitle("Sắp đến lịch uống thuốc").setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text)).setContentIntent(openApp(context, "upcoming:${payload.scheduleId}"))
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC).setAutoCancel(true).setOnlyAlertOnce(true)

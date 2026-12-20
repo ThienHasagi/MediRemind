@@ -3,6 +3,7 @@ package com.example.mediremind.alarm
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
@@ -254,7 +255,9 @@ class MedicineReminderService : Service() {
             val open = PendingIntent.getActivity(context, 0,
                 Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            return NotificationCompat.Builder(context, CHANNEL_ID).setSmallIcon(R.drawable.ic_launcher)
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification_medicine)
+                .setLargeIcon(BitmapFactory.decodeResource(context.resources, R.drawable.ic_notification_art))
                 .setContentTitle(when {
                     payload.isTest -> "Nghe thử âm thanh nhắc thuốc"
                     reminder.atDoseTime -> "Đến giờ uống thuốc • ${payload.medicineName}"
